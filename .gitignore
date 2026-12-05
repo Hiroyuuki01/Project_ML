@@ -1,0 +1,31 @@
+# Byte-compiled / cache Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Jupyter Notebook checkpoints
+.ipynb_checkpoints/
+
+# Virtual Environment
+.venv/
+venv/
+env/
+
+# Konfigurasi lokal IDE
+.vscode/
+
+# File sementara & cache augmentasi lokal
+*.tmp
+*.temp
+*.bak
+~$*
+cache_backtranslate.json
+.DS_Store
+Thumbs.db
+
+# Folder arsip / dataset mentah lama
+Lama/
+
+# File bobot model berukuran besar (> 95 MB, melebihi limit GitHub 100 MB)
+saved_models/model_indobert_full.pt
+**/model_indobert_full.pt

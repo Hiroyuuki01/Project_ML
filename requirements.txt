@@ -1,0 +1,12 @@
+streamlit
+pandas
+numpy
+scikit-learn
+joblib
+torch
+transformers
+peft
+safetensors
+plotly
+matplotlib
+seaborn
