@@ -33,13 +33,15 @@ LORA_DIR = SAVED_DIR / "adapter_indobert_lora"
 HEADS_PATH = LORA_DIR / "heads_7aspek.pt"
 
 DEFAULT_ASPECTS = ["kamar", "kebersihan", "layanan", "makanan", "fasilitas", "lokasi", "harga"]
-DEFAULT_LABELS = ["none", "positif", "netral", "negatif"]
+MAX_LEN = 128
+ID2LABEL = {0: "none", 1: "positif", 2: "netral", 3: "negatif"}
+DEFAULT_LABELS = [ID2LABEL[i] for i in range(4)]
 
 KATA_KUNCI_ASPEK = {
     "kamar": ["kamar", "kasur", "bantal", "ac", "air panas", "kran", "tv", "lampu", "pintu", "luas", "sempit", "empuk"],
     "kebersihan": ["kebersihan", "bersih", "kotor", "bau", "rapi", "noda", "sampah", "serangga", "higienis", "berdebu", "apek"],
     "layanan": ["layanan", "pelayanan", "staf", "staff", "resepsionis", "petugas", "ramah", "lambat", "sopan", "antri", "check in"],
-    "makanan": ["makanan", "sarapan", "breakfast", "menu", "restoran", "resto", "minuman", "enak", "lezat", "hambar"],
+    "makanan": ["makanan", "sarapan", "breakfast", "menu", "restoran", "resto", "minuman", "enak", "lezat", "hambar", "varian"],
     "fasilitas": ["fasilitas", "kolam", "gym", "spa", "wifi", "parkir", "lift", "lobi", "ballroom", "suasana", "nyaman"],
     "lokasi": ["lokasi", "letak", "akses", "jarak", "strategis", "dekat", "macet", "jalan", "mall", "pusat kota"],
     "harga": ["harga", "tarif", "biaya", "mahal", "murah", "worth it", "terjangkau", "sebanding"],
@@ -363,6 +365,40 @@ def tokenisasi_sederhana(teks: str) -> list[str]:
 
 
 # ==========================================
+# ARSITEKTUR MODEL INDOBERT + LoRA
+# ==========================================
+class MultiAspectIndoBERT_LoRA(nn.Module):
+    def __init__(
+        self,
+        base_model_name: str,
+        lora_dir: str | Path,
+        heads_path: str | Path,
+        num_aspects: int = 7,
+        num_classes: int = 4,
+        dropout: float = 0.25,
+    ):
+        super().__init__()
+        base_bert = AutoModel.from_pretrained(base_model_name)
+        self.bert = PeftModel.from_pretrained(base_bert, str(lora_dir))
+
+        hidden_size = base_bert.config.hidden_size  # 768 -> hidden_size * 2 = 1536
+        self.dropout = nn.Dropout(dropout)
+        self.heads = nn.ModuleList(
+            [nn.Linear(hidden_size * 2, num_classes) for _ in range(num_aspects)]
+        )
+        heads_sd = torch.load(heads_path, map_location=DEVICE, weights_only=False)
+        self.heads.load_state_dict(heads_sd)
+
+    def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+        outputs = self.bert(input_ids=input_ids, attention_mask=attention_mask)
+        cls_out = outputs.last_hidden_state[:, 0, :]
+        mask_exp = attention_mask.unsqueeze(-1).expand(outputs.last_hidden_state.size()).float()
+        mean_pool = torch.sum(outputs.last_hidden_state * mask_exp, 1) / mask_exp.sum(1).clamp(min=1e-9)
+        combined = self.dropout(torch.cat([cls_out, mean_pool], dim=1))
+        return torch.stack([head(combined) for head in self.heads], dim=1)
+
+
+# ==========================================
 # LOAD KETIGA MODEL (CACHED)
 # ==========================================
 @st.cache_resource(show_spinner="Menyiapkan model Decision Tree, BiLSTM, dan IndoBERT-LoRA...")
@@ -374,7 +410,7 @@ def load_all_models():
     vocab_kata = bilstm_ckpt["vocab_kata"]
     max_len_bilstm = int(bilstm_ckpt["max_len"])
     aspects = list(bilstm_ckpt.get("aspects", DEFAULT_ASPECTS))
-    labels = list(bilstm_ckpt.get("labels", DEFAULT_LABELS))
+    labels = [ID2LABEL[i] for i in range(4)]
 
     vocab_size, embed_dim = bilstm_sd["embedding.weight"].shape
     num_classes, hidden_quad = bilstm_sd["heads.0.weight"].shape
@@ -397,31 +433,28 @@ def load_all_models():
     tok_source = str(LORA_DIR) if (LORA_DIR / "tokenizer_config.json").exists() else base_model_name
     tokenizer = AutoTokenizer.from_pretrained(tok_source)
 
-    base_encoder = AutoModel.from_pretrained(base_model_name)
-    bert_lora = PeftModel.from_pretrained(base_encoder, str(LORA_DIR))
-    bert_lora.to(DEVICE).eval()
-
-    heads_sd = torch.load(HEADS_PATH, map_location=DEVICE, weights_only=False)
-    bert_num_classes, bert_in_features = heads_sd["0.weight"].shape
-    num_heads = len([k for k in heads_sd.keys() if k.endswith(".weight")])
-
-    bert_heads = nn.ModuleList(
-        [nn.Linear(bert_in_features, bert_num_classes) for _ in range(num_heads)]
+    lora_path = "saved_models/adapter_indobert_lora" if Path("saved_models/adapter_indobert_lora").exists() else str(LORA_DIR)
+    indobert_model = MultiAspectIndoBERT_LoRA(
+        base_model_name=base_model_name,
+        lora_dir=lora_path,
+        heads_path=HEADS_PATH,
+        num_aspects=len(aspects),
+        num_classes=len(ID2LABEL),
     )
-    bert_heads.load_state_dict(heads_sd)
-    bert_heads.to(DEVICE).eval()
+    indobert_model.to(DEVICE)
+    indobert_model.eval()
 
     meta = {
         "aspects": aspects,
         "labels": labels,
-        "id2label": {i: lbl for i, lbl in enumerate(labels)},
+        "id2label": dict(ID2LABEL),
         "vocab_kata": vocab_kata,
         "max_len_bilstm": max_len_bilstm,
+        "max_len_indobert": MAX_LEN,
         "aug_bilstm": bilstm_ckpt.get("augmentasi", "-"),
         "base_bert": base_model_name,
-        "bert_in_features": bert_in_features,
     }
-    return dt_model, bilstm_model, (tokenizer, bert_lora, bert_heads), meta
+    return dt_model, bilstm_model, (tokenizer, indobert_model), meta
 
 
 # ==========================================
@@ -497,6 +530,60 @@ def _encode_teks_lstm(teks: str, vocab: dict, max_len: int):
     )
 
 
+def _cocok_kata_kunci(kl: str, kw: str) -> bool:
+    if len(kw) <= 3:
+        return bool(re.search(rf"\b{re.escape(kw)}\b", kl))
+    return kw in kl
+
+
+def _ekstrak_klausa_per_aspek(teks: str, aspects: list[str]) -> tuple[list[str], dict[str, list[str]]]:
+    pola_pisah = r"(,|\btapi\b|\bnamun\b|\bpadahal\b|\bdan\b)"
+    parts = re.split(pola_pisah, teks.lower())
+
+    klausa_info: list[tuple[str, str]] = []
+    konj_sebelum = ""
+    for p in parts:
+        p_clean = p.strip()
+        if not p_clean:
+            continue
+        if re.fullmatch(pola_pisah, p_clean):
+            konj_sebelum = p_clean
+        else:
+            if len(p_clean) > 3:
+                klausa_info.append((konj_sebelum, p_clean))
+            konj_sebelum = ""
+
+    klausa_list = [kl for _, kl in klausa_info]
+    klausa_per_aspek: dict[str, list[str]] = {asp: [] for asp in aspects}
+    aspek_aktif: list[str] = []
+
+    for konj, kl in klausa_info:
+        matched = []
+        for asp in aspects:
+            if asp == "kamar" and (
+                "kebersihan kamar" in kl
+                or ("kamar mandi" in kl and any(w in kl for w in ["bau", "kotor", "berdebu", "apek"]))
+            ):
+                continue
+            if any(_cocok_kata_kunci(kl, kw) for kw in KATA_KUNCI_ASPEK.get(asp, [])):
+                matched.append(asp)
+
+        if matched:
+            for asp in matched:
+                klausa_per_aspek[asp].append(kl)
+            if konj == "padahal" and aspek_aktif:
+                for asp in matched:
+                    if asp not in aspek_aktif:
+                        aspek_aktif.append(asp)
+            else:
+                aspek_aktif = list(matched)
+        elif aspek_aktif:
+            for asp in aspek_aktif:
+                klausa_per_aspek[asp].append(kl)
+
+    return klausa_list, klausa_per_aspek
+
+
 def predict_bilstm_kalimat(bilstm_model, teks: str, meta: dict, gunakan_fokus_klausa: bool = True):
     aspects = meta["aspects"]
     id2label = meta["id2label"]
@@ -512,25 +599,12 @@ def predict_bilstm_kalimat(bilstm_model, teks: str, meta: dict, gunakan_fokus_kl
     hasil = {asp: id2label[int(p)] for asp, p in zip(aspects, preds_f)}
 
     if gunakan_fokus_klausa:
-        klausa_list = [
-            k.strip()
-            for k in re.split(r",|\btapi\b|\bnamun\b|\bdan\b", teks.lower())
-            if len(k.strip()) > 3
-        ]
+        klausa_list, klausa_per_aspek = _ekstrak_klausa_per_aspek(teks, aspects)
         if len(klausa_list) > 1:
             for idx_asp, asp in enumerate(aspects):
-                klausa_rel = []
-                for kl in klausa_list:
-                    if asp == "kamar" and (
-                        "kebersihan kamar" in kl
-                        or ("kamar mandi" in kl and any(w in kl for w in ["bau", "kotor", "berdebu", "apek"]))
-                    ):
-                        continue
-                    if any(kw in kl for kw in KATA_KUNCI_ASPEK.get(asp, [])):
-                        klausa_rel.append(kl)
-
+                klausa_rel = klausa_per_aspek[asp]
                 if 0 < len(klausa_rel) < len(klausa_list):
-                    teks_fokus = " tapi ".join(klausa_rel) if len(klausa_rel) > 1 else klausa_rel[0]
+                    teks_fokus = ", ".join(klausa_rel) if len(klausa_rel) > 1 else klausa_rel[0]
                     ids_k, msk_k = _encode_teks_lstm(teks_fokus, vocab, max_len)
                     with torch.no_grad():
                         logits_k = bilstm_model(ids_k, msk_k)[:, idx_asp, :]
@@ -543,42 +617,42 @@ def predict_bilstm_kalimat(bilstm_model, teks: str, meta: dict, gunakan_fokus_kl
     return [hasil[asp] for asp in aspects], probs
 
 
-def predict_indobert_lora(bert_bundle, teks: str, meta: dict):
-    tokenizer, bert_lora, bert_heads = bert_bundle
-    labels = meta["labels"]
-    in_features = meta["bert_in_features"]
+def predict_indobert_lora(bert_bundle, teks: str, meta: dict, gunakan_fokus_klausa: bool = True):
+    tokenizer, indobert_model = bert_bundle
+    aspects = meta["aspects"]
 
-    enc = tokenizer(
-        teks,
-        truncation=True,
-        max_length=128,
-        padding="max_length",
-        return_tensors="pt",
-    )
-    input_ids = enc["input_ids"].to(DEVICE)
-    attention_mask = enc["attention_mask"].to(DEVICE)
+    def _infer_probs(teks_uji: str) -> np.ndarray:
+        enc = tokenizer(
+            teks_uji,
+            truncation=True,
+            max_length=MAX_LEN,
+            padding="max_length",
+            return_tensors="pt",
+        )
+        input_ids = enc["input_ids"].to(DEVICE)
+        attention_mask = enc["attention_mask"].to(DEVICE)
+        with torch.no_grad():
+            logits = indobert_model(input_ids=input_ids, attention_mask=attention_mask)
+            return torch.softmax(logits, dim=-1).squeeze(0).cpu().numpy()
 
-    with torch.no_grad():
-        out = bert_lora(input_ids=input_ids, attention_mask=attention_mask)
-        seq_out = out.last_hidden_state
-        cls_pool = seq_out[:, 0, :]
+    probs = _infer_probs(teks)
+    preds_f = np.argmax(probs, axis=-1)
+    hasil = {asp: ID2LABEL[int(p)] for asp, p in zip(aspects, preds_f)}
 
-        if in_features == cls_pool.shape[-1] * 2:
-            mask_exp = attention_mask.unsqueeze(-1).float()
-            mean_pool = (seq_out * mask_exp).sum(dim=1) / mask_exp.sum(dim=1).clamp(min=1e-9)
-            feat = torch.cat([cls_pool, mean_pool], dim=-1)
-        else:
-            feat = cls_pool
+    if gunakan_fokus_klausa:
+        klausa_list, klausa_per_aspek = _ekstrak_klausa_per_aspek(teks, aspects)
+        if len(klausa_list) > 1:
+            for idx_asp, asp in enumerate(aspects):
+                klausa_rel = klausa_per_aspek[asp]
+                if 0 < len(klausa_rel) < len(klausa_list):
+                    teks_fokus = ", ".join(klausa_rel) if len(klausa_rel) > 1 else klausa_rel[0]
+                    probs_k = _infer_probs(teks_fokus)[idx_asp]
+                    pred_k_id = int(np.argmax(probs_k))
+                    if ID2LABEL[pred_k_id] != "none":
+                        hasil[asp] = ID2LABEL[pred_k_id]
+                        probs[idx_asp] = probs_k
 
-        probs_list = []
-        for head in bert_heads:
-            logits = head(feat)
-            probs = torch.softmax(logits, dim=-1).squeeze(0).cpu().numpy()
-            probs_list.append(probs)
-
-    probs_arr = np.array(probs_list)
-    pred_labels = [labels[int(np.argmax(p))] for p in probs_arr]
-    return pred_labels, probs_arr
+    return [hasil[asp] for asp in aspects], probs
 
 
 def badge_html(label: str) -> str:
@@ -675,9 +749,9 @@ with tab_uji:
         jalankan = st.button("Analisis Sentimen Sekarang", type="primary", use_container_width=True)
     with col_opt:
         fokus_klausa = st.toggle(
-            "Aktifkan pemecahan klausa pada BiLSTM",
+            "Aktifkan pemecahan klausa (Clause-Focus) pada BiLSTM & IndoBERT + LoRA",
             value=True,
-            help="Memisahkan klausa berdasarkan kata hubung ('tapi', 'namun', 'dan', koma) agar sentimen berlawanan tetap akurat.",
+            help="Memisahkan klausa berdasarkan koma, 'tapi', 'namun', 'padahal', dan 'dan' agar sentimen antar-aspek tidak saling menyeret.",
         )
 
     if jalankan:
@@ -689,7 +763,9 @@ with tab_uji:
                 pred_lstm, probs_lstm = predict_bilstm_kalimat(
                     bilstm_model, teks_input, meta, gunakan_fokus_klausa=fokus_klausa
                 )
-                pred_bert, probs_bert = predict_indobert_lora(bert_bundle, teks_input, meta)
+                pred_bert, probs_bert = predict_indobert_lora(
+                    bert_bundle, teks_input, meta, gunakan_fokus_klausa=fokus_klausa
+                )
 
             aspects_cap = [a.capitalize() for a in meta["aspects"]]
 
